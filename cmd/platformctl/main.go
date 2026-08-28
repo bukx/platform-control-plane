@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -56,7 +57,7 @@ func runRequest(args []string) error {
 		if err != nil {
 			return err
 		}
-		return doJSONRequest(http.MethodGet, api+"/v1/environment-requests", nil, requestHeaders(args[1:]))
+		return doJSONRequest(http.MethodGet, buildRequestListURL(api, args[1:]), nil, requestHeaders(args[1:]))
 	case "get":
 		api, rest, err := extractAPI(args[1:])
 		if err != nil {
@@ -89,7 +90,14 @@ func runRequest(args []string) error {
 			}
 			headers[auth.HeaderApprovalSignature] = computeApprovalSignature(secret, id, actor, req.Class)
 		}
-		return doJSONRequest(http.MethodPost, api+"/v1/environment-requests/"+id+"/approve", nil, headers)
+		body := map[string]string{}
+		if comment := optionalFlag(rest, "--comment"); comment != "" {
+			body["comment"] = comment
+		}
+		if len(body) == 0 {
+			return doJSONRequest(http.MethodPost, api+"/v1/environment-requests/"+id+"/approve", nil, headers)
+		}
+		return doJSONRequest(http.MethodPost, api+"/v1/environment-requests/"+id+"/approve", body, headers)
 	case "reconcile":
 		api, rest, err := extractAPI(args[1:])
 		if err != nil {
@@ -100,6 +108,26 @@ func runRequest(args []string) error {
 			return err
 		}
 		return doJSONRequest(http.MethodPost, api+"/v1/environment-requests/"+id+"/reconcile", nil, requestHeaders(args[1:]))
+	case "events":
+		api, rest, err := extractAPI(args[1:])
+		if err != nil {
+			return err
+		}
+		id, err := requiredFlag(rest, "--id")
+		if err != nil {
+			return err
+		}
+		return doJSONRequest(http.MethodGet, api+"/v1/environment-requests/"+id+"/events", nil, requestHeaders(args[1:]))
+	case "retry":
+		return runRequestAction(args[1:], "retry")
+	case "cancel":
+		return runRequestAction(args[1:], "cancel")
+	case "suspend":
+		return runRequestAction(args[1:], "suspend")
+	case "resume":
+		return runRequestAction(args[1:], "resume")
+	case "deprovision":
+		return runRequestAction(args[1:], "deprovision")
 	case "wait":
 		api, rest, err := extractAPI(args[1:])
 		if err != nil {
@@ -262,7 +290,7 @@ func waitForCompletion(api, id string, headers map[string]string, timeout time.D
 			return err
 		}
 		switch req.Status {
-		case domain.StatusReady, domain.StatusFailed:
+		case domain.StatusReady, domain.StatusFailed, domain.StatusDeleted, domain.StatusCancelled, domain.StatusSuspended:
 			data, err := json.Marshal(req)
 			if err != nil {
 				return err
@@ -273,6 +301,38 @@ func waitForCompletion(api, id string, headers map[string]string, timeout time.D
 		time.Sleep(1 * time.Second)
 	}
 	return fmt.Errorf("timed out waiting for request %s", id)
+}
+
+func runRequestAction(args []string, action string) error {
+	api, rest, err := extractAPI(args)
+	if err != nil {
+		return err
+	}
+	id, err := requiredFlag(rest, "--id")
+	if err != nil {
+		return err
+	}
+	return doJSONRequest(http.MethodPost, api+"/v1/environment-requests/"+id+"/"+action, nil, requestHeaders(args))
+}
+
+func buildRequestListURL(api string, args []string) string {
+	endpoint := api + "/v1/environment-requests"
+	values := url.Values{}
+	appendParam := func(name string) {
+		if value := optionalFlag(args, name); value != "" {
+			values.Set(strings.ReplaceAll(strings.TrimPrefix(name, "--"), "-", "_"), value)
+		}
+	}
+	appendParam("--status")
+	appendParam("--team")
+	appendParam("--owner")
+	appendParam("--class")
+	appendParam("--page-size")
+	appendParam("--page-token")
+	if len(values) == 0 {
+		return endpoint
+	}
+	return endpoint + "?" + values.Encode()
 }
 
 func extractAPI(args []string) (string, []string, error) {
@@ -343,10 +403,16 @@ func usage() error {
 	return errors.New(`usage:
   platformctl token mint [--subject app-team] [--actor app-team@example.com] [--role requester] [--issuer local-dev] [--audience platform-control-plane] [--ttl 3600] [--secret secret]
   platformctl classes [--api http://localhost:8080] [--token $TOKEN]
-  platformctl request list [--api http://localhost:8080] [--token $TOKEN]
+  platformctl request list [--status ready] [--team platform] [--owner mcmoney] [--class preview] [--page-size 50] [--page-token 0] [--api http://localhost:8080] [--token $TOKEN]
   platformctl request get --id <request-id> [--api http://localhost:8080] [--token $TOKEN]
-  platformctl request approve --id <request-id> [--api http://localhost:8080] [--token $TOKEN] [--approval-secret secret]
+  platformctl request events --id <request-id> [--api http://localhost:8080] [--token $TOKEN]
+  platformctl request approve --id <request-id> [--comment "approved for release window"] [--api http://localhost:8080] [--token $TOKEN] [--approval-secret secret]
   platformctl request reconcile --id <request-id> [--api http://localhost:8080] [--token $TOKEN]
+  platformctl request retry --id <request-id> [--api http://localhost:8080] [--token $TOKEN]
+  platformctl request cancel --id <request-id> [--api http://localhost:8080] [--token $TOKEN]
+  platformctl request suspend --id <request-id> [--api http://localhost:8080] [--token $TOKEN]
+  platformctl request resume --id <request-id> [--api http://localhost:8080] [--token $TOKEN]
+  platformctl request deprovision --id <request-id> [--api http://localhost:8080] [--token $TOKEN]
   platformctl request wait --id <request-id> [--timeout 60] [--api http://localhost:8080] [--token $TOKEN]
   platformctl request create --app <app> --team <team> --class <class> --region <region> --ttl <hours> --owner <owner> --repo <git-url> [--revision main] [--labels k=v,k2=v2] [--api http://localhost:8080] [--token $TOKEN]`)
 }

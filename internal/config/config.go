@@ -37,6 +37,7 @@ type Config struct {
 	GitProvider            string
 	GitHubRepo             string
 	GitPRCreate            bool
+	GitWorkspaceMode       string
 	ClusterName            string
 	KubeApply              bool
 	KubeconfigPath         string
@@ -44,9 +45,13 @@ type Config struct {
 	QueueBuffer            int
 	ReconcileMaxAttempts   int
 	ReconcileLeaseSec      int
+	ReconcileLeaseRenewSec int
 	ReconcilePollMS        int
 	ReconcileBackoffSec    int
 	ReconcileBackoffMaxSec int
+	ExpiryScanSec          int
+	DriftScanSec           int
+	DriftRequeueAfterSec   int
 	OTLPTraceEndpoint      string
 	OTelServiceName        string
 	PrometheusEnabled      bool
@@ -90,6 +95,7 @@ func Load() (Config, error) {
 		GitProvider:            envOrDefault("PLATFORM_GIT_PROVIDER", "github"),
 		GitHubRepo:             envOrDefault("PLATFORM_GITHUB_REPO", ""),
 		GitPRCreate:            envOrDefault("PLATFORM_GIT_PR_CREATE", "false") == "true",
+		GitWorkspaceMode:       gitWorkspaceModeDefault(),
 		ClusterName:            envOrDefault("PLATFORM_CLUSTER_NAME", "platform-dev"),
 		KubeApply:              envOrDefault("PLATFORM_K8S_APPLY", "false") == "true",
 		KubeconfigPath:         os.Getenv("PLATFORM_KUBECONFIG"),
@@ -97,9 +103,13 @@ func Load() (Config, error) {
 		QueueBuffer:            intEnvOrDefault("PLATFORM_QUEUE_BUFFER", 32),
 		ReconcileMaxAttempts:   intEnvOrDefault("PLATFORM_RECONCILE_MAX_ATTEMPTS", 5),
 		ReconcileLeaseSec:      intEnvOrDefault("PLATFORM_RECONCILE_LEASE_SECONDS", 30),
+		ReconcileLeaseRenewSec: intEnvOrDefault("PLATFORM_RECONCILE_LEASE_RENEW_SECONDS", 0),
 		ReconcilePollMS:        intEnvOrDefault("PLATFORM_RECONCILE_POLL_MS", 750),
 		ReconcileBackoffSec:    intEnvOrDefault("PLATFORM_RECONCILE_BACKOFF_SECONDS", 1),
 		ReconcileBackoffMaxSec: intEnvOrDefault("PLATFORM_RECONCILE_MAX_BACKOFF_SECONDS", 30),
+		ExpiryScanSec:          intEnvOrDefault("PLATFORM_EXPIRY_SCAN_SECONDS", 60),
+		DriftScanSec:           intEnvOrDefault("PLATFORM_DRIFT_SCAN_SECONDS", 120),
+		DriftRequeueAfterSec:   intEnvOrDefault("PLATFORM_DRIFT_REQUEUE_AFTER_SECONDS", 300),
 		OTLPTraceEndpoint:      os.Getenv("PLATFORM_OTLP_ENDPOINT"),
 		OTelServiceName:        envOrDefault("PLATFORM_OTEL_SERVICE_NAME", "platform-control-plane"),
 		PrometheusEnabled:      envOrDefault("PLATFORM_PROMETHEUS_ENABLED", "true") == "true",
@@ -195,6 +205,22 @@ func (c Config) validate() error {
 	if c.GitPromotionMode == "pull_request" && !c.GitPushEnabled {
 		return fmt.Errorf("pull-request promotion requires PLATFORM_GIT_PUSH_ENABLED=true")
 	}
+	if c.GitWorkspaceMode != "shared" && c.GitWorkspaceMode != "isolated" {
+		return fmt.Errorf("unsupported PLATFORM_GIT_WORKSPACE_MODE %q", c.GitWorkspaceMode)
+	}
+	if c.ReconcileLeaseRenewSec < 0 || c.ExpiryScanSec < 0 || c.DriftScanSec < 0 || c.DriftRequeueAfterSec < 0 {
+		return fmt.Errorf("scan and renewal intervals must be zero or positive")
+	}
 
 	return nil
+}
+
+func gitWorkspaceModeDefault() string {
+	if value := strings.TrimSpace(os.Getenv("PLATFORM_GIT_WORKSPACE_MODE")); value != "" {
+		return value
+	}
+	if envOrDefault("PLATFORM_GIT_PUSH_ENABLED", "false") == "true" {
+		return "isolated"
+	}
+	return "shared"
 }

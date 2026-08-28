@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,9 +23,15 @@ type PlatformService interface {
 	ListClasses(context.Context) ([]domain.EnvironmentClass, error)
 	ListRequests(context.Context) ([]domain.EnvironmentRequest, error)
 	GetRequest(context.Context, string) (domain.EnvironmentRequest, error)
+	ListEvents(context.Context, string) ([]domain.RequestEvent, error)
 	CreateRequest(context.Context, domain.CreateRequestInput) (domain.EnvironmentRequest, error)
-	ApproveRequest(context.Context, string) (domain.EnvironmentRequest, error)
+	ApproveRequest(context.Context, string, domain.ApprovalInput) (domain.EnvironmentRequest, error)
 	ReconcileRequest(context.Context, string) (domain.EnvironmentRequest, error)
+	RetryRequest(context.Context, string) (domain.EnvironmentRequest, error)
+	CancelRequest(context.Context, string) (domain.EnvironmentRequest, error)
+	SuspendRequest(context.Context, string) (domain.EnvironmentRequest, error)
+	ResumeRequest(context.Context, string) (domain.EnvironmentRequest, error)
+	DeprovisionRequest(context.Context, string) (domain.EnvironmentRequest, error)
 }
 
 type Server struct {
@@ -71,8 +80,14 @@ func (s *Server) routes() {
 	s.mux.Handle("GET /v1/environment-requests", s.withIdentity([]auth.Role{auth.RoleViewer, auth.RoleRequester, auth.RoleApprover, auth.RoleAdmin}, http.HandlerFunc(s.handleListRequests)))
 	s.mux.Handle("POST /v1/environment-requests", s.withIdentity([]auth.Role{auth.RoleRequester, auth.RoleAdmin}, http.HandlerFunc(s.handleCreateRequest)))
 	s.mux.Handle("GET /v1/environment-requests/{id}", s.withIdentity([]auth.Role{auth.RoleViewer, auth.RoleRequester, auth.RoleApprover, auth.RoleAdmin}, http.HandlerFunc(s.handleGetRequest)))
+	s.mux.Handle("GET /v1/environment-requests/{id}/events", s.withIdentity([]auth.Role{auth.RoleViewer, auth.RoleRequester, auth.RoleApprover, auth.RoleAdmin}, http.HandlerFunc(s.handleListEvents)))
 	s.mux.Handle("POST /v1/environment-requests/{id}/approve", s.withIdentity([]auth.Role{auth.RoleApprover, auth.RoleAdmin}, http.HandlerFunc(s.handleApproveRequest)))
 	s.mux.Handle("POST /v1/environment-requests/{id}/reconcile", s.withIdentity([]auth.Role{auth.RoleApprover, auth.RoleAdmin}, http.HandlerFunc(s.handleReconcileRequest)))
+	s.mux.Handle("POST /v1/environment-requests/{id}/retry", s.withIdentity([]auth.Role{auth.RoleApprover, auth.RoleAdmin}, http.HandlerFunc(s.handleRetryRequest)))
+	s.mux.Handle("POST /v1/environment-requests/{id}/cancel", s.withIdentity([]auth.Role{auth.RoleRequester, auth.RoleApprover, auth.RoleAdmin}, http.HandlerFunc(s.handleCancelRequest)))
+	s.mux.Handle("POST /v1/environment-requests/{id}/suspend", s.withIdentity([]auth.Role{auth.RoleApprover, auth.RoleAdmin}, http.HandlerFunc(s.handleSuspendRequest)))
+	s.mux.Handle("POST /v1/environment-requests/{id}/resume", s.withIdentity([]auth.Role{auth.RoleApprover, auth.RoleAdmin}, http.HandlerFunc(s.handleResumeRequest)))
+	s.mux.Handle("POST /v1/environment-requests/{id}/deprovision", s.withIdentity([]auth.Role{auth.RoleApprover, auth.RoleAdmin}, http.HandlerFunc(s.handleDeprovisionRequest)))
 }
 
 func (s *Server) handleNotFound(w http.ResponseWriter, _ *http.Request) {
@@ -124,7 +139,18 @@ func (s *Server) handleListRequests(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	filtered := filterRequests(items, r.URL.Query())
+	pageSize := clampPageSize(r.URL.Query().Get("page_size"))
+	offset, err := parsePageToken(r.URL.Query().Get("page_token"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	paged, nextToken := paginateRequests(filtered, offset, pageSize)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items":           paged,
+		"next_page_token": nextToken,
+	})
 }
 
 func (s *Server) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
@@ -154,9 +180,25 @@ func (s *Server) handleGetRequest(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, req)
 }
 
+func (s *Server) handleListEvents(w http.ResponseWriter, r *http.Request) {
+	items, err := s.service.ListEvents(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
 func (s *Server) handleApproveRequest(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	req, err := s.service.ApproveRequest(r.Context(), id)
+	var in domain.ApprovalInput
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+
+	req, err := s.service.ApproveRequest(r.Context(), r.PathValue("id"), in)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -166,13 +208,57 @@ func (s *Server) handleApproveRequest(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleReconcileRequest(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	req, err := s.service.ReconcileRequest(r.Context(), id)
+	req, err := s.service.ReconcileRequest(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
 
+	writeJSON(w, http.StatusAccepted, req)
+}
+
+func (s *Server) handleRetryRequest(w http.ResponseWriter, r *http.Request) {
+	req, err := s.service.RetryRequest(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, req)
+}
+
+func (s *Server) handleCancelRequest(w http.ResponseWriter, r *http.Request) {
+	req, err := s.service.CancelRequest(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, req)
+}
+
+func (s *Server) handleSuspendRequest(w http.ResponseWriter, r *http.Request) {
+	req, err := s.service.SuspendRequest(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, req)
+}
+
+func (s *Server) handleResumeRequest(w http.ResponseWriter, r *http.Request) {
+	req, err := s.service.ResumeRequest(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, req)
+}
+
+func (s *Server) handleDeprovisionRequest(w http.ResponseWriter, r *http.Request) {
+	req, err := s.service.DeprovisionRequest(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
 	writeJSON(w, http.StatusAccepted, req)
 }
 
@@ -256,4 +342,74 @@ func NamedChecker(name string, checker ReadinessChecker) namedChecker {
 		name:    strings.TrimSpace(fmt.Sprintf("%s", name)),
 		checker: checker,
 	}
+}
+
+func filterRequests(items []domain.EnvironmentRequest, query url.Values) []domain.EnvironmentRequest {
+	statusFilter := strings.TrimSpace(query.Get("status"))
+	teamFilter := strings.TrimSpace(query.Get("team"))
+	ownerFilter := strings.TrimSpace(query.Get("owner"))
+	classFilter := strings.TrimSpace(query.Get("class"))
+
+	if statusFilter == "" && teamFilter == "" && ownerFilter == "" && classFilter == "" {
+		return items
+	}
+
+	out := make([]domain.EnvironmentRequest, 0, len(items))
+	for _, item := range items {
+		if statusFilter != "" && string(item.Status) != statusFilter {
+			continue
+		}
+		if teamFilter != "" && item.Team != teamFilter {
+			continue
+		}
+		if ownerFilter != "" && item.Owner != ownerFilter {
+			continue
+		}
+		if classFilter != "" && item.Class != classFilter {
+			continue
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+func clampPageSize(raw string) int {
+	if raw == "" {
+		return 50
+	}
+	size, err := strconv.Atoi(raw)
+	if err != nil || size <= 0 {
+		return 50
+	}
+	if size > 200 {
+		return 200
+	}
+	return size
+}
+
+func parsePageToken(raw string) (int, error) {
+	if raw == "" {
+		return 0, nil
+	}
+	offset, err := strconv.Atoi(raw)
+	if err != nil || offset < 0 {
+		return 0, fmt.Errorf("invalid page_token %q", raw)
+	}
+	return offset, nil
+}
+
+func paginateRequests(items []domain.EnvironmentRequest, offset, pageSize int) ([]domain.EnvironmentRequest, string) {
+	if offset >= len(items) {
+		return []domain.EnvironmentRequest{}, ""
+	}
+
+	end := offset + pageSize
+	if end > len(items) {
+		end = len(items)
+	}
+	nextToken := ""
+	if end < len(items) {
+		nextToken = strconv.Itoa(end)
+	}
+	return items[offset:end], nextToken
 }

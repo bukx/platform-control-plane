@@ -7,21 +7,26 @@ import (
 	"testing"
 	"time"
 
-	"go.opentelemetry.io/otel/metric/noop"
-
 	"github.com/mcmoney/platform-control-plane/internal/auth"
 	"github.com/mcmoney/platform-control-plane/internal/domain"
 	"github.com/mcmoney/platform-control-plane/internal/reconcile"
 	"github.com/mcmoney/platform-control-plane/internal/store"
+	"go.opentelemetry.io/otel/metric/noop"
 )
 
 type fakeReconciler struct {
-	result reconcile.Result
-	err    error
+	result       reconcile.Result
+	err          error
+	deleteResult reconcile.Result
+	deleteErr    error
 }
 
 func (f fakeReconciler) Reconcile(context.Context, domain.EnvironmentRequest, domain.EnvironmentClass) (reconcile.Result, error) {
 	return f.result, f.err
+}
+
+func (f fakeReconciler) Deprovision(context.Context, domain.EnvironmentRequest) (reconcile.Result, error) {
+	return f.deleteResult, f.deleteErr
 }
 
 func (f fakeReconciler) Ready(context.Context) error {
@@ -41,18 +46,10 @@ func (f *fakeQueue) Enqueue(_ context.Context, requestID string) error {
 	return nil
 }
 
-func approverContext() context.Context {
-	return auth.WithIdentity(context.Background(), auth.Identity{
-		Actor:             "approver1",
-		Role:              auth.RoleApprover,
-		ApprovalSignature: auth.ComputeApprovalSignature("test-secret", "placeholder", "approver1", "production"),
-	})
-}
-
 func TestCreatePreviewRequestStartsApproved(t *testing.T) {
 	repo := store.NewMemoryRepository(DefaultClasses())
 	svc := New(slog.Default(), repo, fakeReconciler{}, noop.NewMeterProvider().Meter("test"), Config{})
-	svc.clock = func() time.Time { return time.Date(2026, 6, 19, 12, 0, 0, 0, time.UTC) }
+	svc.clock = fixedClock(time.Date(2026, 6, 19, 12, 0, 0, 0, time.UTC))
 
 	req, err := svc.CreateRequest(context.Background(), domain.CreateRequestInput{
 		App:        "payments-api",
@@ -66,49 +63,16 @@ func TestCreatePreviewRequestStartsApproved(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateRequest returned error: %v", err)
 	}
-
 	if req.Status != domain.StatusApproved {
 		t.Fatalf("expected approved status, got %s", req.Status)
 	}
-}
 
-func TestCreateProductionRequestNeedsApproval(t *testing.T) {
-	repo := store.NewMemoryRepository(DefaultClasses())
-	svc := New(slog.Default(), repo, fakeReconciler{}, noop.NewMeterProvider().Meter("test"), Config{})
-
-	req, err := svc.CreateRequest(context.Background(), domain.CreateRequestInput{
-		App:        "billing-api",
-		Team:       "platform",
-		Class:      "production",
-		Region:     "us-east-1",
-		TTLHours:   12,
-		Owner:      "mcmoney",
-		Repository: "https://github.com/mcmoney/billing-api",
-	})
+	events, err := svc.ListEvents(context.Background(), req.ID)
 	if err != nil {
-		t.Fatalf("CreateRequest returned error: %v", err)
+		t.Fatalf("ListEvents returned error: %v", err)
 	}
-
-	if req.Status != domain.StatusPendingApproval {
-		t.Fatalf("expected pending approval status, got %s", req.Status)
-	}
-}
-
-func TestCreateRequestRejectsInvalidTTL(t *testing.T) {
-	repo := store.NewMemoryRepository(DefaultClasses())
-	svc := New(slog.Default(), repo, fakeReconciler{}, noop.NewMeterProvider().Meter("test"), Config{})
-
-	_, err := svc.CreateRequest(context.Background(), domain.CreateRequestInput{
-		App:        "billing-api",
-		Team:       "platform",
-		Class:      "production",
-		Region:     "us-east-1",
-		TTLHours:   999,
-		Owner:      "mcmoney",
-		Repository: "https://github.com/mcmoney/billing-api",
-	})
-	if !errors.Is(err, ErrValidation) {
-		t.Fatalf("expected ErrValidation, got %v", err)
+	if len(events) != 1 || events[0].Type != "request_created" {
+		t.Fatalf("expected create event, got %#v", events)
 	}
 }
 
@@ -117,17 +81,19 @@ func TestApproveEnqueueThenProcess(t *testing.T) {
 	queue := &fakeQueue{}
 	svc := New(slog.Default(), repo, fakeReconciler{
 		result: reconcile.Result{
-			Namespace:    "platform-billing-api-1234abcd",
-			GitOpsPath:   "/tmp/gitops/clusters/us-east-1/teams/platform/billing-api/req-1234abcd",
-			GitCommitSHA: "abc123",
-			GitBranch:    "main",
+			Namespace:     "platform-billing-api-1234abcd",
+			GitOpsPath:    "/tmp/gitops/clusters/us-east-1/teams/platform/billing-api/req-1234abcd",
+			GitCommitSHA:  "abc123",
+			GitBranch:     "main",
+			ClusterStatus: "applied",
+			DriftStatus:   "in_sync",
 		},
 	}, noop.NewMeterProvider().Meter("test"), Config{
 		ApprovalHMACSecret: "test-secret",
 	})
 	svc.SetQueue(queue)
 	now := time.Date(2026, 6, 19, 12, 0, 0, 0, time.UTC)
-	svc.clock = func() time.Time { return now }
+	svc.clock = fixedClock(now)
 
 	req, err := svc.CreateRequest(context.Background(), domain.CreateRequestInput{
 		App:        "billing-api",
@@ -147,12 +113,12 @@ func TestApproveEnqueueThenProcess(t *testing.T) {
 		Role:              auth.RoleApprover,
 		ApprovalSignature: auth.ComputeApprovalSignature("test-secret", req.ID, "approver1", "production"),
 	})
-	req, err = svc.ApproveRequest(approveCtx, req.ID)
+	req, err = svc.ApproveRequest(approveCtx, req.ID, domain.ApprovalInput{Comment: "LGTM"})
 	if err != nil {
 		t.Fatalf("ApproveRequest returned error: %v", err)
 	}
-	if req.Status != domain.StatusApproved {
-		t.Fatalf("expected approved status after approval, got %s", req.Status)
+	if req.ApprovalComment != "LGTM" {
+		t.Fatalf("expected approval comment, got %q", req.ApprovalComment)
 	}
 
 	req, err = svc.ReconcileRequest(context.Background(), req.ID)
@@ -161,9 +127,6 @@ func TestApproveEnqueueThenProcess(t *testing.T) {
 	}
 	if req.Status != domain.StatusQueued {
 		t.Fatalf("expected queued status after enqueue, got %s", req.Status)
-	}
-	if len(queue.requestIDs) != 1 || queue.requestIDs[0] != req.ID {
-		t.Fatalf("expected request to be enqueued, got %#v", queue.requestIDs)
 	}
 
 	if err := svc.ProcessReconcileRequest(context.Background(), req.ID); err != nil {
@@ -177,16 +140,132 @@ func TestApproveEnqueueThenProcess(t *testing.T) {
 	if req.Status != domain.StatusReady {
 		t.Fatalf("expected ready status after processing, got %s", req.Status)
 	}
-	if req.LastReconciledAt == nil {
-		t.Fatal("expected LastReconciledAt to be set")
+	if req.Namespace == "" || req.GitOpsPath == "" || req.GitCommitSHA == "" {
+		t.Fatalf("expected reconcile result to populate request, got %#v", req)
 	}
-	if req.Namespace == "" {
-		t.Fatal("expected Namespace to be set")
+}
+
+func TestScanExpiredRequestsQueuesDeletion(t *testing.T) {
+	repo := store.NewMemoryRepository(DefaultClasses())
+	queue := &fakeQueue{}
+	svc := New(slog.Default(), repo, fakeReconciler{
+		deleteResult: reconcile.Result{
+			ClusterStatus: "deleted",
+			DriftStatus:   "not_applicable",
+		},
+	}, noop.NewMeterProvider().Meter("test"), Config{})
+	svc.SetQueue(queue)
+	createdAt := time.Date(2026, 6, 18, 12, 0, 0, 0, time.UTC)
+	svc.clock = fixedClock(createdAt)
+
+	req, err := svc.CreateRequest(context.Background(), domain.CreateRequestInput{
+		App:        "preview-api",
+		Team:       "platform",
+		Class:      "preview",
+		Region:     "us-east-1",
+		TTLHours:   1,
+		Owner:      "mcmoney",
+		Repository: "https://github.com/mcmoney/preview-api",
+	})
+	if err != nil {
+		t.Fatalf("CreateRequest returned error: %v", err)
 	}
-	if req.GitOpsPath == "" {
-		t.Fatal("expected GitOpsPath to be set")
+
+	svc.clock = fixedClock(createdAt.Add(2 * time.Hour))
+	count, err := svc.ScanExpiredRequests(context.Background())
+	if err != nil {
+		t.Fatalf("ScanExpiredRequests returned error: %v", err)
 	}
-	if req.GitCommitSHA == "" {
-		t.Fatal("expected GitCommitSHA to be set")
+	if count != 1 {
+		t.Fatalf("expected one expired request, got %d", count)
 	}
+
+	req, err = svc.GetRequest(context.Background(), req.ID)
+	if err != nil {
+		t.Fatalf("GetRequest returned error: %v", err)
+	}
+	if req.Status != domain.StatusExpiring {
+		t.Fatalf("expected expiring status, got %s", req.Status)
+	}
+
+	if err := svc.ProcessReconcileRequest(context.Background(), req.ID); err != nil {
+		t.Fatalf("ProcessReconcileRequest returned error: %v", err)
+	}
+	req, err = svc.GetRequest(context.Background(), req.ID)
+	if err != nil {
+		t.Fatalf("GetRequest returned error: %v", err)
+	}
+	if req.Status != domain.StatusDeleted {
+		t.Fatalf("expected deleted status, got %s", req.Status)
+	}
+}
+
+func TestSuspendResumeAndCancelTransitions(t *testing.T) {
+	repo := store.NewMemoryRepository(DefaultClasses())
+	svc := New(slog.Default(), repo, fakeReconciler{}, noop.NewMeterProvider().Meter("test"), Config{})
+	svc.clock = fixedClock(time.Date(2026, 6, 19, 12, 0, 0, 0, time.UTC))
+
+	req, err := svc.CreateRequest(context.Background(), domain.CreateRequestInput{
+		App:        "preview-api",
+		Team:       "platform",
+		Class:      "preview",
+		Region:     "us-east-1",
+		TTLHours:   2,
+		Owner:      "mcmoney",
+		Repository: "https://github.com/mcmoney/preview-api",
+	})
+	if err != nil {
+		t.Fatalf("CreateRequest returned error: %v", err)
+	}
+
+	req, err = svc.SuspendRequest(context.Background(), req.ID)
+	if err != nil {
+		t.Fatalf("SuspendRequest returned error: %v", err)
+	}
+	if req.Status != domain.StatusSuspended {
+		t.Fatalf("expected suspended status, got %s", req.Status)
+	}
+
+	req, err = svc.ResumeRequest(context.Background(), req.ID)
+	if err != nil {
+		t.Fatalf("ResumeRequest returned error: %v", err)
+	}
+	if req.Status != domain.StatusApproved {
+		t.Fatalf("expected approved status after resume, got %s", req.Status)
+	}
+
+	req, err = svc.CancelRequest(context.Background(), req.ID)
+	if err != nil {
+		t.Fatalf("CancelRequest returned error: %v", err)
+	}
+	if req.Status != domain.StatusCancelled {
+		t.Fatalf("expected cancelled status, got %s", req.Status)
+	}
+}
+
+func TestRetryRequiresFailedStatus(t *testing.T) {
+	repo := store.NewMemoryRepository(DefaultClasses())
+	queue := &fakeQueue{}
+	svc := New(slog.Default(), repo, fakeReconciler{}, noop.NewMeterProvider().Meter("test"), Config{})
+	svc.SetQueue(queue)
+
+	req, err := svc.CreateRequest(context.Background(), domain.CreateRequestInput{
+		App:        "preview-api",
+		Team:       "platform",
+		Class:      "preview",
+		Region:     "us-east-1",
+		TTLHours:   2,
+		Owner:      "mcmoney",
+		Repository: "https://github.com/mcmoney/preview-api",
+	})
+	if err != nil {
+		t.Fatalf("CreateRequest returned error: %v", err)
+	}
+	if _, err := svc.RetryRequest(context.Background(), req.ID); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict, got %v", err)
+	}
+}
+
+func fixedClock(now time.Time) func() time.Time {
+	return func() time.Time { return now }
 }

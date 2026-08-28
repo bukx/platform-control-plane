@@ -88,6 +88,7 @@ func (p *PostgresBackend) Claim(ctx context.Context, workerID string, leaseDurat
 		}
 		return Job{}, fmt.Errorf("claim reconcile job: %w", err)
 	}
+	job.WorkerID = workerID
 	return job, nil
 }
 
@@ -128,6 +129,25 @@ func (p *PostgresBackend) Retry(ctx context.Context, job Job, cause error, backo
 	_, err := p.pool.Exec(ctx, query, job.ID, status, cause.Error(), int(backoff.Seconds()))
 	if err != nil {
 		return fmt.Errorf("retry reconcile job %d: %w", job.ID, err)
+	}
+	return nil
+}
+
+func (p *PostgresBackend) Renew(ctx context.Context, job Job, leaseDuration time.Duration) error {
+	const query = `
+	update reconcile_jobs
+	set leased_until = now() + ($3 * interval '1 second'),
+		updated_at = now()
+	where id = $1
+	  and worker_id = $2
+	  and status = 'leased'
+	`
+	tag, err := p.pool.Exec(ctx, query, job.ID, job.WorkerID, int(leaseDuration.Seconds()))
+	if err != nil {
+		return fmt.Errorf("renew reconcile job %d lease: %w", job.ID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("renew reconcile job %d lease: lease is no longer owned by worker %s", job.ID, job.WorkerID)
 	}
 	return nil
 }

@@ -11,6 +11,11 @@ const (
 	StatusReconciling     RequestStatus = "reconciling"
 	StatusReady           RequestStatus = "ready"
 	StatusFailed          RequestStatus = "failed"
+	StatusExpiring        RequestStatus = "expiring"
+	StatusDeleting        RequestStatus = "deleting"
+	StatusDeleted         RequestStatus = "deleted"
+	StatusCancelled       RequestStatus = "cancelled"
+	StatusSuspended       RequestStatus = "suspended"
 )
 
 type EnvironmentClass struct {
@@ -46,6 +51,7 @@ type EnvironmentRequest struct {
 	ApprovedAt              *time.Time        `json:"approved_at,omitempty"`
 	ApprovedBy              string            `json:"approved_by,omitempty"`
 	ApprovalSignature       string            `json:"approval_signature,omitempty"`
+	ApprovalComment         string            `json:"approval_comment,omitempty"`
 	LastReconciledAt        *time.Time        `json:"last_reconciled_at,omitempty"`
 	GitCommitSHA            string            `json:"git_commit_sha,omitempty"`
 	GitBranch               string            `json:"git_branch,omitempty"`
@@ -58,6 +64,9 @@ type EnvironmentRequest struct {
 	QuotaProfile            string            `json:"quota_profile,omitempty"`
 	PolicyPacks             []string          `json:"policy_packs,omitempty"`
 	EstimatedMonthlyCostUSD int               `json:"estimated_monthly_cost_usd,omitempty"`
+	DeleteRequestedAt       *time.Time        `json:"delete_requested_at,omitempty"`
+	DeletedAt               *time.Time        `json:"deleted_at,omitempty"`
+	SuspendedAt             *time.Time        `json:"suspended_at,omitempty"`
 }
 
 type CreateRequestInput struct {
@@ -70,4 +79,18 @@ type CreateRequestInput struct {
 	Repository string            `json:"repository"`
 	Revision   string            `json:"revision"`
 	Labels     map[string]string `json:"labels,omitempty"`
+}
+
+type ApprovalInput struct {
+	Comment string `json:"comment"`
+}
+
+type RequestEvent struct {
+	ID        int64             `json:"id"`
+	RequestID string            `json:"request_id"`
+	Type      string            `json:"type"`
+	Message   string            `json:"message"`
+	Actor     string            `json:"actor,omitempty"`
+	Metadata  map[string]string `json:"metadata,omitempty"`
+	CreatedAt time.Time         `json:"created_at"`
 }

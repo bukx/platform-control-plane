@@ -3,6 +3,7 @@ package reconcile
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -41,6 +42,7 @@ type Config struct {
 	GitProvider            string
 	GitHubRepo             string
 	GitPRCreate            bool
+	GitWorkspaceMode       string
 	KubeApply              bool
 	KubeconfigPath         string
 }
@@ -60,6 +62,7 @@ type Result struct {
 
 type Reconciler interface {
 	Reconcile(context.Context, domain.EnvironmentRequest, domain.EnvironmentClass) (Result, error)
+	Deprovision(context.Context, domain.EnvironmentRequest) (Result, error)
 	Ready(context.Context) error
 }
 
@@ -102,7 +105,7 @@ func NewGitOpsKubernetesReconciler(logger *slog.Logger, cfg Config) (*GitOpsKube
 
 func (r *GitOpsKubernetesReconciler) Reconcile(ctx context.Context, req domain.EnvironmentRequest, class domain.EnvironmentClass) (Result, error) {
 	namespace := buildNamespace(req)
-	relativePath := filepath.Join("clusters", req.Region, "teams", req.Team, req.App, req.ID)
+	relativePath := requestRelativePath(req)
 	absolutePath := filepath.Join(r.cfg.GitOpsRepoPath, relativePath)
 
 	if err := os.MkdirAll(absolutePath, 0o755); err != nil {
@@ -136,7 +139,7 @@ func (r *GitOpsKubernetesReconciler) Reconcile(ctx context.Context, req domain.E
 		}
 	}
 
-	publishResult, err := r.publishGitOps(ctx, relativePath, req)
+	publishResult, err := r.publishGitOps(ctx, relativePath, req, false)
 	if err != nil {
 		return Result{}, err
 	}
@@ -167,7 +170,54 @@ func (r *GitOpsKubernetesReconciler) Reconcile(ctx context.Context, req domain.E
 	}, nil
 }
 
+func (r *GitOpsKubernetesReconciler) Deprovision(ctx context.Context, req domain.EnvironmentRequest) (Result, error) {
+	relativePath := requestRelativePath(req)
+	absolutePath := filepath.Join(r.cfg.GitOpsRepoPath, relativePath)
+
+	if r.client != nil && strings.TrimSpace(req.Namespace) != "" {
+		err := r.client.CoreV1().Namespaces().Delete(ctx, req.Namespace, metav1.DeleteOptions{})
+		if err != nil && !k8serrors.IsNotFound(err) {
+			return Result{}, fmt.Errorf("delete namespace %s: %w", req.Namespace, err)
+		}
+	}
+
+	if err := os.RemoveAll(absolutePath); err != nil {
+		return Result{}, fmt.Errorf("remove gitops path: %w", err)
+	}
+
+	publishResult, err := r.publishGitOps(ctx, relativePath, req, true)
+	if err != nil {
+		return Result{}, err
+	}
+	if err := r.closePromotionPullRequest(ctx, req); err != nil {
+		return Result{}, err
+	}
+
+	r.logger.Info("environment_deprovisioned",
+		"request_id", req.ID,
+		"gitops_path", absolutePath,
+		"git_commit_sha", publishResult.CommitSHA,
+	)
+
+	return Result{
+		GitCommitSHA:       publishResult.CommitSHA,
+		GitBranch:          publishResult.Branch,
+		GitPromotionMode:   publishResult.PromotionMode,
+		GitPromotionBranch: publishResult.PromotionBranch,
+		GitPromotionURL:    publishResult.PromotionURL,
+		ClusterStatus:      "deleted",
+		DriftStatus:        "not_applicable",
+		DriftSummary:       "",
+	}, nil
+}
+
 func (r *GitOpsKubernetesReconciler) Ready(ctx context.Context) error {
+	if r.cfg.GitWorkspaceMode == "" {
+		r.cfg.GitWorkspaceMode = "shared"
+	}
+	if r.cfg.GitWorkspaceMode != "shared" && r.cfg.GitWorkspaceMode != "isolated" {
+		return fmt.Errorf("unsupported git workspace mode %q", r.cfg.GitWorkspaceMode)
+	}
 	if err := os.MkdirAll(r.cfg.GitOpsRepoPath, 0o755); err != nil {
 		return fmt.Errorf("ensure gitops repo path: %w", err)
 	}
@@ -185,10 +235,10 @@ func (r *GitOpsKubernetesReconciler) Ready(ctx context.Context) error {
 			return fmt.Errorf("gh cli unavailable for pull-request promotion: %w", err)
 		}
 	}
-	if err := r.ensureGitRepo(ctx); err != nil {
+	if err := r.ensureGitRepo(ctx, r.cfg.GitOpsRepoPath); err != nil {
 		return err
 	}
-	if err := r.ensureGitRemote(ctx); err != nil {
+	if err := r.ensureGitRemote(ctx, r.cfg.GitOpsRepoPath); err != nil {
 		return err
 	}
 	if r.cfg.GitPush {
@@ -204,7 +254,7 @@ func (r *GitOpsKubernetesReconciler) Ready(ctx context.Context) error {
 	return nil
 }
 
-func (r *GitOpsKubernetesReconciler) publishGitOps(ctx context.Context, relativePath string, req domain.EnvironmentRequest) (gitPublishResult, error) {
+func (r *GitOpsKubernetesReconciler) publishGitOps(ctx context.Context, relativePath string, req domain.EnvironmentRequest, deletePath bool) (gitPublishResult, error) {
 	if !r.cfg.GitCommit {
 		return gitPublishResult{
 			Branch:        r.cfg.GitBaseBranch,
@@ -212,13 +262,24 @@ func (r *GitOpsKubernetesReconciler) publishGitOps(ctx context.Context, relative
 		}, nil
 	}
 
-	if err := os.MkdirAll(r.cfg.GitOpsRepoPath, 0o755); err != nil {
+	workspaceDir := r.cfg.GitOpsRepoPath
+	cleanup := func() {}
+	if r.shouldUseIsolatedWorkspace() {
+		var err error
+		workspaceDir, cleanup, err = r.prepareGitWorkspace(ctx, relativePath, deletePath)
+		if err != nil {
+			return gitPublishResult{}, err
+		}
+		defer cleanup()
+	}
+
+	if err := os.MkdirAll(workspaceDir, 0o755); err != nil {
 		return gitPublishResult{}, fmt.Errorf("create gitops repo path: %w", err)
 	}
-	if err := r.ensureGitRepo(ctx); err != nil {
+	if err := r.ensureGitRepo(ctx, workspaceDir); err != nil {
 		return gitPublishResult{}, err
 	}
-	if err := r.ensureGitRemote(ctx); err != nil {
+	if err := r.ensureGitRemote(ctx, workspaceDir); err != nil {
 		return gitPublishResult{}, err
 	}
 	baseBranch := fallbackBranch(r.cfg.GitBaseBranch, r.cfg.GitBranch)
@@ -227,20 +288,26 @@ func (r *GitOpsKubernetesReconciler) publishGitOps(ctx context.Context, relative
 	if r.cfg.GitPromotionMode == "pull_request" {
 		promotionBranch = fmt.Sprintf("%s/%s", sanitizeBranchSegment(r.cfg.GitPromotionBranchPref), sanitizeBranchSegment(req.ID))
 	}
-	if err := r.checkoutBranch(ctx, baseBranch, promotionBranch); err != nil {
+	if err := r.checkoutBranch(ctx, workspaceDir, baseBranch, promotionBranch); err != nil {
 		return gitPublishResult{}, err
 	}
 
-	if _, err := r.runGit(ctx, "add", relativePath); err != nil {
+	addArgs := []string{"add"}
+	if deletePath {
+		addArgs = append(addArgs, "-A", "--", relativePath)
+	} else {
+		addArgs = append(addArgs, relativePath)
+	}
+	if _, err := r.runGit(ctx, workspaceDir, addArgs...); err != nil {
 		return gitPublishResult{}, err
 	}
 
-	status, err := r.runGit(ctx, "status", "--porcelain", "--", relativePath)
+	status, err := r.runGit(ctx, workspaceDir, "status", "--porcelain", "--", relativePath)
 	if err != nil {
 		return gitPublishResult{}, err
 	}
 	if strings.TrimSpace(status) == "" {
-		sha, headErr := r.currentCommitSHA(ctx)
+		sha, headErr := r.currentCommitSHA(ctx, workspaceDir)
 		if headErr != nil {
 			return gitPublishResult{
 				Branch:          promotionBranch,
@@ -257,7 +324,10 @@ func (r *GitOpsKubernetesReconciler) publishGitOps(ctx context.Context, relative
 	}
 
 	message := fmt.Sprintf("reconcile %s for %s/%s", req.ID, req.Team, req.App)
-	if _, err := r.runGit(ctx,
+	if deletePath {
+		message = fmt.Sprintf("deprovision %s for %s/%s", req.ID, req.Team, req.App)
+	}
+	if _, err := r.runGit(ctx, workspaceDir,
 		"-c", "user.name="+r.cfg.GitAuthorName,
 		"-c", "user.email="+r.cfg.GitAuthorEmail,
 		"commit", "-m", message,
@@ -265,7 +335,7 @@ func (r *GitOpsKubernetesReconciler) publishGitOps(ctx context.Context, relative
 		return gitPublishResult{}, err
 	}
 
-	sha, err := r.currentCommitSHA(ctx)
+	sha, err := r.currentCommitSHA(ctx, workspaceDir)
 	if err != nil {
 		return gitPublishResult{}, err
 	}
@@ -276,11 +346,11 @@ func (r *GitOpsKubernetesReconciler) publishGitOps(ctx context.Context, relative
 		if r.cfg.GitPromotionMode == "pull_request" {
 			pushBranch = promotionBranch
 		}
-		if _, err := r.runGit(ctx, "push", r.cfg.GitRemoteName, "HEAD:"+pushBranch); err != nil {
+		if _, err := r.runGit(ctx, workspaceDir, "push", r.cfg.GitRemoteName, "HEAD:"+pushBranch); err != nil {
 			return gitPublishResult{}, err
 		}
 		if r.cfg.GitPromotionMode == "pull_request" && r.cfg.GitPRCreate {
-			prURL, err = r.createOrUpdatePullRequest(ctx, promotionBranch, baseBranch, req)
+			prURL, err = r.createOrUpdatePullRequest(ctx, workspaceDir, promotionBranch, baseBranch, req)
 			if err != nil {
 				return gitPublishResult{}, err
 			}
@@ -296,58 +366,58 @@ func (r *GitOpsKubernetesReconciler) publishGitOps(ctx context.Context, relative
 	}, nil
 }
 
-func (r *GitOpsKubernetesReconciler) ensureGitRepo(ctx context.Context) error {
-	gitDir := filepath.Join(r.cfg.GitOpsRepoPath, ".git")
+func (r *GitOpsKubernetesReconciler) ensureGitRepo(ctx context.Context, dir string) error {
+	gitDir := filepath.Join(dir, ".git")
 	if _, err := os.Stat(gitDir); err == nil {
 		return nil
 	}
-	_, err := r.runGit(ctx, "init", "-b", r.cfg.GitBranch)
+	_, err := r.runGit(ctx, dir, "init", "-b", fallbackBranch(r.cfg.GitBranch, "main"))
 	if err != nil {
 		return err
 	}
 	return nil
 }
 
-func (r *GitOpsKubernetesReconciler) ensureGitRemote(ctx context.Context) error {
+func (r *GitOpsKubernetesReconciler) ensureGitRemote(ctx context.Context, dir string) error {
 	if !r.cfg.GitPush || strings.TrimSpace(r.cfg.GitOpsRepoURL) == "" {
 		return nil
 	}
 
-	current, err := r.runGit(ctx, "remote", "get-url", r.cfg.GitRemoteName)
+	current, err := r.runGit(ctx, dir, "remote", "get-url", r.cfg.GitRemoteName)
 	if err == nil {
 		if strings.TrimSpace(current) == strings.TrimSpace(r.cfg.GitOpsRepoURL) {
 			return nil
 		}
-		_, err = r.runGit(ctx, "remote", "set-url", r.cfg.GitRemoteName, r.cfg.GitOpsRepoURL)
+		_, err = r.runGit(ctx, dir, "remote", "set-url", r.cfg.GitRemoteName, r.cfg.GitOpsRepoURL)
 		return err
 	}
 
-	_, err = r.runGit(ctx, "remote", "add", r.cfg.GitRemoteName, r.cfg.GitOpsRepoURL)
+	_, err = r.runGit(ctx, dir, "remote", "add", r.cfg.GitRemoteName, r.cfg.GitOpsRepoURL)
 	return err
 }
 
-func (r *GitOpsKubernetesReconciler) checkoutBranch(ctx context.Context, baseBranch, targetBranch string) error {
-	if _, err := r.runGit(ctx, "checkout", "-B", baseBranch); err != nil {
+func (r *GitOpsKubernetesReconciler) checkoutBranch(ctx context.Context, dir, baseBranch, targetBranch string) error {
+	if _, err := r.runGit(ctx, dir, "checkout", "-B", baseBranch); err != nil {
 		return err
 	}
 	if targetBranch == "" || targetBranch == baseBranch {
 		return nil
 	}
-	_, err := r.runGit(ctx, "checkout", "-B", targetBranch)
+	_, err := r.runGit(ctx, dir, "checkout", "-B", targetBranch)
 	return err
 }
 
-func (r *GitOpsKubernetesReconciler) currentCommitSHA(ctx context.Context) (string, error) {
-	output, err := r.runGit(ctx, "rev-parse", "HEAD")
+func (r *GitOpsKubernetesReconciler) currentCommitSHA(ctx context.Context, dir string) (string, error) {
+	output, err := r.runGit(ctx, dir, "rev-parse", "HEAD")
 	if err != nil {
 		return "", err
 	}
 	return strings.TrimSpace(output), nil
 }
 
-func (r *GitOpsKubernetesReconciler) runGit(ctx context.Context, args ...string) (string, error) {
+func (r *GitOpsKubernetesReconciler) runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = r.cfg.GitOpsRepoPath
+	cmd.Dir = dir
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(output)))
@@ -355,7 +425,7 @@ func (r *GitOpsKubernetesReconciler) runGit(ctx context.Context, args ...string)
 	return string(output), nil
 }
 
-func (r *GitOpsKubernetesReconciler) createOrUpdatePullRequest(ctx context.Context, branch, base string, req domain.EnvironmentRequest) (string, error) {
+func (r *GitOpsKubernetesReconciler) createOrUpdatePullRequest(ctx context.Context, dir, branch, base string, req domain.EnvironmentRequest) (string, error) {
 	if _, err := exec.LookPath("gh"); err != nil {
 		return "", fmt.Errorf("gh cli is required for pull-request promotion: %w", err)
 	}
@@ -367,28 +437,125 @@ func (r *GitOpsKubernetesReconciler) createOrUpdatePullRequest(ctx context.Conte
 		return "", fmt.Errorf("unable to resolve GitHub repo for pull-request promotion")
 	}
 
-	existing, err := r.runCommand(ctx, "gh", "pr", "list", "--repo", repo, "--head", branch, "--base", base, "--json", "url", "--jq", ".[0].url")
+	existing, err := r.runCommand(ctx, dir, "gh", "pr", "list", "--repo", repo, "--head", branch, "--base", base, "--json", "url", "--jq", ".[0].url")
 	if err == nil && strings.TrimSpace(existing) != "" {
 		return strings.TrimSpace(existing), nil
 	}
 
 	title := fmt.Sprintf("Promote %s for %s/%s", req.ID, req.Team, req.App)
 	body := fmt.Sprintf("Automated GitOps promotion for request `%s`.\n\n- team: `%s`\n- app: `%s`\n- class: `%s`\n- region: `%s`\n- revision: `%s`\n", req.ID, req.Team, req.App, req.Class, req.Region, req.Revision)
-	url, err := r.runCommand(ctx, "gh", "pr", "create", "--repo", repo, "--base", base, "--head", branch, "--title", title, "--body", body)
+	url, err := r.runCommand(ctx, dir, "gh", "pr", "create", "--repo", repo, "--base", base, "--head", branch, "--title", title, "--body", body)
 	if err != nil {
 		return "", err
 	}
 	return strings.TrimSpace(url), nil
 }
 
-func (r *GitOpsKubernetesReconciler) runCommand(ctx context.Context, name string, args ...string) (string, error) {
+func (r *GitOpsKubernetesReconciler) runCommand(ctx context.Context, dir, name string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Dir = r.cfg.GitOpsRepoPath
+	if dir != "" {
+		cmd.Dir = dir
+	}
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, strings.TrimSpace(string(output)))
 	}
 	return string(output), nil
+}
+
+func (r *GitOpsKubernetesReconciler) shouldUseIsolatedWorkspace() bool {
+	mode := strings.TrimSpace(r.cfg.GitWorkspaceMode)
+	if mode == "" {
+		mode = "shared"
+	}
+	return mode == "isolated"
+}
+
+func (r *GitOpsKubernetesReconciler) prepareGitWorkspace(ctx context.Context, relativePath string, deletePath bool) (string, func(), error) {
+	tempDir, err := os.MkdirTemp("", "platform-gitops-*")
+	if err != nil {
+		return "", nil, fmt.Errorf("create git workspace: %w", err)
+	}
+	cleanup := func() {
+		_ = os.RemoveAll(tempDir)
+	}
+
+	cloneSource := strings.TrimSpace(r.cfg.GitOpsRepoURL)
+	if cloneSource == "" {
+		if _, err := os.Stat(filepath.Join(r.cfg.GitOpsRepoPath, ".git")); err == nil {
+			cloneSource = r.cfg.GitOpsRepoPath
+		}
+	}
+
+	if cloneSource != "" {
+		if _, err := r.runCommand(ctx, "", "git", "clone", cloneSource, tempDir); err != nil {
+			cleanup()
+			return "", nil, fmt.Errorf("clone git workspace: %w", err)
+		}
+	} else {
+		if _, err := r.runGit(ctx, tempDir, "init", "-b", fallbackBranch(r.cfg.GitBranch, "main")); err != nil {
+			cleanup()
+			return "", nil, fmt.Errorf("init git workspace: %w", err)
+		}
+	}
+
+	if err := r.populateWorkspacePath(tempDir, relativePath, deletePath); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	return tempDir, cleanup, nil
+}
+
+func (r *GitOpsKubernetesReconciler) populateWorkspacePath(workspaceDir, relativePath string, deletePath bool) error {
+	targetPath := filepath.Join(workspaceDir, relativePath)
+	if err := os.RemoveAll(targetPath); err != nil {
+		return fmt.Errorf("reset workspace path: %w", err)
+	}
+	if deletePath {
+		return nil
+	}
+
+	sourcePath := filepath.Join(r.cfg.GitOpsRepoPath, relativePath)
+	if _, err := os.Stat(sourcePath); err != nil {
+		return fmt.Errorf("stat rendered gitops path: %w", err)
+	}
+	if err := copyDir(sourcePath, targetPath); err != nil {
+		return fmt.Errorf("copy rendered gitops manifests: %w", err)
+	}
+	return nil
+}
+
+func (r *GitOpsKubernetesReconciler) closePromotionPullRequest(ctx context.Context, req domain.EnvironmentRequest) error {
+	if req.GitPromotionMode != "pull_request" {
+		return nil
+	}
+	if _, err := exec.LookPath("gh"); err != nil {
+		return nil
+	}
+
+	if strings.TrimSpace(req.GitPromotionURL) != "" {
+		if _, err := r.runCommand(ctx, "", "gh", "pr", "close", req.GitPromotionURL, "--comment", "Closed automatically after environment deprovision."); err != nil {
+			r.logger.Warn("close_pull_request_failed", "request_id", req.ID, "error", err)
+		}
+		return nil
+	}
+
+	repo := strings.TrimSpace(r.cfg.GitHubRepo)
+	if repo == "" {
+		repo = inferGitHubRepo(r.cfg.GitOpsRepoURL)
+	}
+	if repo == "" || strings.TrimSpace(req.GitPromotionBranch) == "" {
+		return nil
+	}
+
+	url, err := r.runCommand(ctx, "", "gh", "pr", "list", "--repo", repo, "--head", req.GitPromotionBranch, "--json", "url", "--jq", ".[0].url")
+	if err != nil || strings.TrimSpace(url) == "" {
+		return nil
+	}
+	if _, err := r.runCommand(ctx, "", "gh", "pr", "close", strings.TrimSpace(url), "--comment", "Closed automatically after environment deprovision."); err != nil {
+		r.logger.Warn("close_pull_request_failed", "request_id", req.ID, "error", err)
+	}
+	return nil
 }
 
 func (r *GitOpsKubernetesReconciler) applyToCluster(ctx context.Context, namespace string, req domain.EnvironmentRequest, class domain.EnvironmentClass) (clusterFeedback, error) {
@@ -539,6 +706,10 @@ func newClientset(kubeconfigPath string) (kubernetes.Interface, error) {
 	}
 
 	return client, nil
+}
+
+func requestRelativePath(req domain.EnvironmentRequest) string {
+	return filepath.Join("clusters", req.Region, "teams", req.Team, req.App, req.ID)
 }
 
 func buildNamespace(req domain.EnvironmentRequest) string {
@@ -828,4 +999,55 @@ func maxInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func copyDir(src, dst string) error {
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		srcPath := filepath.Join(src, entry.Name())
+		dstPath := filepath.Join(dst, entry.Name())
+		if entry.IsDir() {
+			if err := copyDir(srcPath, dstPath); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := copyFile(srcPath, dstPath); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	info, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, info.Mode())
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+
+	if _, err := io.Copy(out, in); err != nil {
+		return err
+	}
+	return out.Close()
 }

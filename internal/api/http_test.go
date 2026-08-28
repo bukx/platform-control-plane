@@ -11,14 +11,13 @@ import (
 	"testing"
 	"time"
 
-	"go.opentelemetry.io/otel/metric/noop"
-
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/mcmoney/platform-control-plane/internal/auth"
 	"github.com/mcmoney/platform-control-plane/internal/domain"
 	"github.com/mcmoney/platform-control-plane/internal/reconcile"
 	"github.com/mcmoney/platform-control-plane/internal/service"
 	"github.com/mcmoney/platform-control-plane/internal/store"
+	"go.opentelemetry.io/otel/metric/noop"
 )
 
 func TestCreateAndFetchRequest(t *testing.T) {
@@ -73,6 +72,85 @@ func TestCreateAndFetchRequest(t *testing.T) {
 	}
 }
 
+func TestListRequestsSupportsFilteringAndPagination(t *testing.T) {
+	repo := store.NewMemoryRepository(service.DefaultClasses())
+	svc := service.New(slog.Default(), repo, fakeAPITestReconciler{}, noop.NewMeterProvider().Meter("test"), service.Config{})
+	authenticator, err := auth.NewAuthenticator(context.Background(), auth.Config{
+		Enabled:         true,
+		StaticJWTSecret: "test-secret",
+	})
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	server := NewServer(slog.Default(), authenticator, svc, time.Second, NamedChecker("repository", repo), NamedChecker("auth", authenticator))
+
+	for _, item := range []domain.CreateRequestInput{
+		{App: "a", Team: "platform", Class: "preview", Region: "us-east-1", TTLHours: 24, Owner: "mcmoney", Repository: "https://github.com/mcmoney/a"},
+		{App: "b", Team: "platform", Class: "preview", Region: "us-east-1", TTLHours: 24, Owner: "mcmoney", Repository: "https://github.com/mcmoney/b"},
+		{App: "c", Team: "payments", Class: "preview", Region: "us-east-1", TTLHours: 24, Owner: "other", Repository: "https://github.com/mcmoney/c"},
+	} {
+		if _, err := svc.CreateRequest(context.Background(), item); err != nil {
+			t.Fatalf("CreateRequest: %v", err)
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/environment-requests?team=platform&page_size=1", nil)
+	req.Header.Set("Authorization", "Bearer "+mintTestToken(t, "test-secret", "viewer1", "viewer1@example.com", string(auth.RoleViewer)))
+	res := httptest.NewRecorder()
+	server.Handler().ServeHTTP(res, req)
+
+	if res.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", res.Code)
+	}
+
+	var payload map[string]any
+	if err := json.NewDecoder(res.Body).Decode(&payload); err != nil {
+		t.Fatalf("Decode response: %v", err)
+	}
+	items := payload["items"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("expected one item on first page, got %d", len(items))
+	}
+	if payload["next_page_token"] == "" {
+		t.Fatal("expected next_page_token to be set")
+	}
+}
+
+func TestListEventsEndpointReturnsAuditTrail(t *testing.T) {
+	repo := store.NewMemoryRepository(service.DefaultClasses())
+	svc := service.New(slog.Default(), repo, fakeAPITestReconciler{}, noop.NewMeterProvider().Meter("test"), service.Config{})
+	authenticator, err := auth.NewAuthenticator(context.Background(), auth.Config{
+		Enabled:         true,
+		StaticJWTSecret: "test-secret",
+	})
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	server := NewServer(slog.Default(), authenticator, svc, time.Second, NamedChecker("repository", repo), NamedChecker("auth", authenticator))
+
+	created, err := svc.CreateRequest(context.Background(), domain.CreateRequestInput{
+		App:        "payments-api",
+		Team:       "platform",
+		Class:      "preview",
+		Region:     "us-east-1",
+		TTLHours:   24,
+		Owner:      "mcmoney",
+		Repository: "https://github.com/mcmoney/payments-api",
+	})
+	if err != nil {
+		t.Fatalf("CreateRequest: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/environment-requests/"+created.ID+"/events", nil)
+	req.Header.Set("Authorization", "Bearer "+mintTestToken(t, "test-secret", "viewer1", "viewer1@example.com", string(auth.RoleViewer)))
+	res := httptest.NewRecorder()
+	server.Handler().ServeHTTP(res, req)
+
+	if res.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", res.Code)
+	}
+}
+
 func TestRejectsMissingAuthHeaders(t *testing.T) {
 	repo := store.NewMemoryRepository(service.DefaultClasses())
 	svc := service.New(slog.Default(), repo, fakeAPITestReconciler{}, noop.NewMeterProvider().Meter("test"), service.Config{})
@@ -97,6 +175,10 @@ func TestRejectsMissingAuthHeaders(t *testing.T) {
 type fakeAPITestReconciler struct{}
 
 func (fakeAPITestReconciler) Reconcile(context.Context, domain.EnvironmentRequest, domain.EnvironmentClass) (reconcile.Result, error) {
+	return reconcile.Result{}, nil
+}
+
+func (fakeAPITestReconciler) Deprovision(context.Context, domain.EnvironmentRequest) (reconcile.Result, error) {
 	return reconcile.Result{}, nil
 }
 

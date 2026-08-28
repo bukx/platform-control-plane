@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -83,6 +84,7 @@ func main() {
 		GitProvider:            cfg.GitProvider,
 		GitHubRepo:             cfg.GitHubRepo,
 		GitPRCreate:            cfg.GitPRCreate,
+		GitWorkspaceMode:       cfg.GitWorkspaceMode,
 		KubeApply:              cfg.KubeApply,
 		KubeconfigPath:         cfg.KubeconfigPath,
 	})
@@ -104,12 +106,17 @@ func main() {
 	workerPool := queue.NewWorkerPool(logger, queueBackend, svc.ProcessReconcileRequest, queue.Config{
 		Workers:       cfg.ReconcileWorkers,
 		LeaseDuration: time.Duration(cfg.ReconcileLeaseSec) * time.Second,
+		LeaseRenewal:  time.Duration(cfg.ReconcileLeaseRenewSec) * time.Second,
 		PollInterval:  time.Duration(cfg.ReconcilePollMS) * time.Millisecond,
 		BaseBackoff:   time.Duration(cfg.ReconcileBackoffSec) * time.Second,
 		MaxBackoff:    time.Duration(cfg.ReconcileBackoffMaxSec) * time.Second,
 	})
 	workerWG := workerPool.Start(workerCtx)
 	defer workerWG.Wait()
+	startPeriodicController(workerCtx, logger, "expiry_scan", time.Duration(cfg.ExpiryScanSec)*time.Second, svc.ScanExpiredRequests)
+	startPeriodicController(workerCtx, logger, "drift_scan", time.Duration(cfg.DriftScanSec)*time.Second, func(ctx context.Context) (int, error) {
+		return svc.ScanDriftedRequests(ctx, time.Duration(cfg.DriftRequeueAfterSec)*time.Second)
+	})
 
 	if cfg.StorageBackend == "memory" {
 		if replayed, err := svc.ReplayQueuedRequests(context.Background()); err != nil {
@@ -195,4 +202,30 @@ func buildQueueBackend(repo store.Repository, cfg config.Config) (queue.Backend,
 	}
 
 	return queue.NewMemoryBackend(cfg.QueueBuffer, cfg.ReconcileMaxAttempts), nil
+}
+
+func startPeriodicController(ctx context.Context, logger *slog.Logger, name string, interval time.Duration, fn func(context.Context) (int, error)) {
+	if interval <= 0 || fn == nil {
+		return
+	}
+
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				count, err := fn(ctx)
+				if err != nil {
+					logger.Error("controller_run_failed", "controller", name, "error", err)
+					continue
+				}
+				if count > 0 {
+					logger.Info("controller_run_completed", "controller", name, "count", count)
+				}
+			}
+		}
+	}()
 }

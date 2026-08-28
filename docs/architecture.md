@@ -11,6 +11,7 @@ The important thing is the workflow:
 3. Sensitive classes require approval
 4. Approved requests are queued for asynchronous reconciliation
 5. Workers write GitOps artifacts, commit them into Git, optionally push upstream, and can bootstrap base Kubernetes resources
+6. Periodic controllers requeue drift checks and expire old environments into deprovision
 
 That sequence maps cleanly to real platform work, where the control plane owns policy and orchestration while downstream systems own provisioning.
 
@@ -33,6 +34,8 @@ Policy engine and workflow logic:
 - enforces approval-before-reconcile
 - verifies signed approvals
 - enqueues reconciliation work instead of doing it inline
+- handles suspend, resume, retry, cancel, and deprovision actions
+- emits audit events for lifecycle transitions
 - records telemetry counters and spans
 - updates timestamps for operational visibility
 
@@ -46,7 +49,7 @@ Simple platform-facing auth context:
 
 ### `internal/queue`
 
-Background worker pool for reconciliation jobs. This keeps the API responsive and makes the control plane read more like a real operator-oriented system than a synchronous demo handler.
+Background worker pool for reconcile and deprovision jobs. This keeps the API responsive and makes the control plane read more like a real operator-oriented system than a synchronous demo handler. Workers also renew leases during long-running jobs so claims do not expire mid-flight.
 
 ### `internal/reconcile`
 
@@ -58,10 +61,11 @@ Turns an approved request into something an actual platform team would recognize
 - default-deny ingress `NetworkPolicy`
 
 Those manifests are written into a GitOps tree, committed into Git, optionally pushed to a remote, and the same reconcile can optionally apply the namespace bootstrap directly to a live cluster.
+For HA-safe publishing, Git writes can run in isolated per-job workspaces instead of sharing one mutable repo directory.
 
 ### `internal/api`
 
-HTTP transport only. Handlers decode requests, call the service layer, and return JSON.
+HTTP transport only. Handlers decode requests, support filtering/pagination, expose request events, call the service layer, and return JSON.
 
 ### `cmd/platformd`
 
@@ -82,8 +86,8 @@ Thin CLI that makes the API usable in demos, scripts, and GitHub Actions.
 
 ## Recommended Roadmap
 
-1. Add persistent storage and migration tooling
-2. Add audit events for approvals and reconciles
-3. Add async workers and retries
-4. Add authN/authZ with workload and human identities
-5. Add GitOps or infra reconciler adapters
+1. Add namespace-finalizer style teardown verification instead of fire-and-forget delete requests
+2. Add richer event metadata and actor attribution for every automated controller decision
+3. Add alternate reconciler adapters for Terraform or Crossplane-backed environments
+4. Add server-side list filtering in the Postgres repository for large installations
+5. Add webhooks or notifications for key lifecycle transitions

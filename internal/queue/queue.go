@@ -22,6 +22,7 @@ type Job struct {
 	RequestID   string
 	Attempts    int
 	MaxAttempts int
+	WorkerID    string
 }
 
 type Backend interface {
@@ -29,12 +30,14 @@ type Backend interface {
 	Claim(context.Context, string, time.Duration) (Job, error)
 	Complete(context.Context, Job) error
 	Retry(context.Context, Job, error, time.Duration, bool) error
+	Renew(context.Context, Job, time.Duration) error
 	Ready(context.Context) error
 }
 
 type Config struct {
 	Workers       int
 	LeaseDuration time.Duration
+	LeaseRenewal  time.Duration
 	PollInterval  time.Duration
 	BaseBackoff   time.Duration
 	MaxBackoff    time.Duration
@@ -56,6 +59,12 @@ func NewWorkerPool(logger *slog.Logger, backend Backend, processor Processor, cf
 	}
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = 750 * time.Millisecond
+	}
+	if cfg.LeaseRenewal <= 0 {
+		cfg.LeaseRenewal = cfg.LeaseDuration / 2
+	}
+	if cfg.LeaseRenewal <= 0 || cfg.LeaseRenewal >= cfg.LeaseDuration {
+		cfg.LeaseRenewal = maxDuration(time.Second, cfg.LeaseDuration/2)
 	}
 	if cfg.BaseBackoff <= 0 {
 		cfg.BaseBackoff = 1 * time.Second
@@ -106,7 +115,10 @@ func (w *WorkerPool) runWorker(ctx context.Context, workerID int) {
 		}
 
 		w.logger.Info("reconcile_worker_processing", "worker_id", workerID, "request_id", job.RequestID, "attempt", job.Attempts)
+		job.WorkerID = workerName
+		stopRenew := w.startLeaseRenewer(ctx, job)
 		if err := w.processor(ctx, job.RequestID); err != nil {
+			stopRenew()
 			terminal := job.Attempts >= job.MaxAttempts
 			backoff := exponentialBackoff(w.cfg.BaseBackoff, w.cfg.MaxBackoff, job.Attempts)
 			if retryErr := w.backend.Retry(ctx, job, err, backoff, terminal); retryErr != nil {
@@ -116,9 +128,37 @@ func (w *WorkerPool) runWorker(ctx context.Context, workerID int) {
 			continue
 		}
 
+		stopRenew()
 		if err := w.backend.Complete(ctx, job); err != nil {
 			w.logger.Error("reconcile_worker_complete_failed", "worker_id", workerID, "request_id", job.RequestID, "error", err)
 		}
+	}
+}
+
+func (w *WorkerPool) startLeaseRenewer(ctx context.Context, job Job) func() {
+	if w.cfg.LeaseRenewal <= 0 || job.WorkerID == "" {
+		return func() {}
+	}
+
+	stop := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(w.cfg.LeaseRenewal)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-stop:
+				return
+			case <-ticker.C:
+				if err := w.backend.Renew(ctx, job, w.cfg.LeaseDuration); err != nil {
+					w.logger.Error("reconcile_worker_lease_renew_failed", "request_id", job.RequestID, "worker_id", job.WorkerID, "error", err)
+				}
+			}
+		}
+	}()
+	return func() {
+		close(stop)
 	}
 }
 
@@ -132,4 +172,11 @@ func exponentialBackoff(base, max time.Duration, attempts int) time.Duration {
 		return max
 	}
 	return delay
+}
+
+func maxDuration(a, b time.Duration) time.Duration {
+	if a > b {
+		return a
+	}
+	return b
 }
