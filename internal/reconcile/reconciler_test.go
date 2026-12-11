@@ -17,7 +17,7 @@ func TestIsolatedGitWorkspacePublishesAndDeletes(t *testing.T) {
 	renderDir := t.TempDir()
 	seedDir := t.TempDir()
 
-	runGit(t, "", "init", "--bare", remoteDir)
+	runGit(t, "", "init", "--bare", "--initial-branch=main", remoteDir)
 	runGit(t, "", "clone", remoteDir, seedDir)
 	runGit(t, seedDir, "config", "user.name", "Test User")
 	runGit(t, seedDir, "config", "user.email", "test@example.com")

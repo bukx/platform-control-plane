@@ -2,10 +2,10 @@ package queue
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"log/slog"
 	"math"
-	"strconv"
 	"sync"
 	"time"
 )
@@ -94,7 +94,6 @@ func (w *WorkerPool) Start(ctx context.Context) *sync.WaitGroup {
 }
 
 func (w *WorkerPool) runWorker(ctx context.Context, workerID int) {
-	workerName := "worker-" + time.Now().UTC().Format("150405") + "-" + strconv.Itoa(workerID)
 	for {
 		select {
 		case <-ctx.Done():
@@ -103,6 +102,7 @@ func (w *WorkerPool) runWorker(ctx context.Context, workerID int) {
 		default:
 		}
 
+		workerName := "worker-" + rand.Text()
 		job, err := w.backend.Claim(ctx, workerName, w.cfg.LeaseDuration)
 		if err != nil {
 			if errors.Is(err, ErrNoJob) {
