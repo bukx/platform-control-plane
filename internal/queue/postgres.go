@@ -76,7 +76,7 @@ func (p *PostgresBackend) Claim(ctx context.Context, workerID string, leaseDurat
 	`
 
 	var job Job
-	err := p.pool.QueryRow(ctx, query, workerID, int(leaseDuration.Seconds())).Scan(
+	err := p.pool.QueryRow(ctx, query, workerID, leaseDuration.Seconds()).Scan(
 		&job.ID,
 		&job.RequestID,
 		&job.Attempts,
@@ -101,10 +101,16 @@ func (p *PostgresBackend) Complete(ctx context.Context, job Job) error {
 		last_error = '',
 		updated_at = now()
 	where id = $1
+	  and worker_id = $2
+	  and status = 'leased'
+	  and leased_until > now()
 	`
-	_, err := p.pool.Exec(ctx, query, job.ID)
+	tag, err := p.pool.Exec(ctx, query, job.ID, job.WorkerID)
 	if err != nil {
 		return fmt.Errorf("complete reconcile job %d: %w", job.ID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("complete reconcile job %d: lease lost", job.ID)
 	}
 	return nil
 }
@@ -125,10 +131,16 @@ func (p *PostgresBackend) Retry(ctx context.Context, job Job, cause error, backo
 		next_run_at = now() + ($4 * interval '1 second'),
 		updated_at = now()
 	where id = $1
+	  and worker_id = $5
+	  and status = 'leased'
+	  and leased_until > now()
 	`
-	_, err := p.pool.Exec(ctx, query, job.ID, status, cause.Error(), int(backoff.Seconds()))
+	tag, err := p.pool.Exec(ctx, query, job.ID, status, cause.Error(), backoff.Seconds(), job.WorkerID)
 	if err != nil {
 		return fmt.Errorf("retry reconcile job %d: %w", job.ID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("retry reconcile job %d: lease lost", job.ID)
 	}
 	return nil
 }
@@ -141,8 +153,9 @@ func (p *PostgresBackend) Renew(ctx context.Context, job Job, leaseDuration time
 	where id = $1
 	  and worker_id = $2
 	  and status = 'leased'
+	  and leased_until > now()
 	`
-	tag, err := p.pool.Exec(ctx, query, job.ID, job.WorkerID, int(leaseDuration.Seconds()))
+	tag, err := p.pool.Exec(ctx, query, job.ID, job.WorkerID, leaseDuration.Seconds())
 	if err != nil {
 		return fmt.Errorf("renew reconcile job %d lease: %w", job.ID, err)
 	}
