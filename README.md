@@ -1,6 +1,6 @@
 # Platform Control Plane
 
-[![CI](https://github.com/bukx/platform-control-plane/actions/workflows/ci.yml/badge.svg)](https://github.com/bukx/platform-control-plane/actions/workflows/ci.yml)
+[![CI](https://github.com/bukx/platform-control-plane/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/bukx/platform-control-plane/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush)
 [![Release](https://img.shields.io/github/v/release/bukx/platform-control-plane)](https://github.com/bukx/platform-control-plane/releases)
 
 `platform-control-plane` is a thin internal developer platform control plane that accepts environment requests, enforces approval policy, persists state in Postgres, emits OpenTelemetry telemetry, drives async reconciliation, and publishes real GitOps commits plus Kubernetes bootstrap artifacts.
